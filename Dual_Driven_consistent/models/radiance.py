@@ -21,11 +21,11 @@ from .radiance_fusion import RadianceFusion
 class RadianceReconstruction(nn.Module):
     """N2 airlight estimation followed by physical reconstruction and F3 fusion."""
 
-    def __init__(self, image_size=(240, 320)):
+    def __init__(self, image_size=(240, 320)):  # 参数设计和Transmission设计基本一致
         super(RadianceReconstruction, self).__init__()
         feature_width = 32
         norm_type = "instance"
-        channels = 3
+        channels = 3 # 最终输出airlight是3通道
         token_dim = 32
         patch_size = 2
         norm_layer2 = nn.LayerNorm
@@ -45,6 +45,7 @@ class RadianceReconstruction(nn.Module):
         self.num_features = int(token_dim * 2 ** (self.num_layers - 1))
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
         self.token_dim = token_dim
+
         self.patch_embedding = PatchEmbedding(
             image_size=image_size,
             patch_size=patch_size,
@@ -52,6 +53,7 @@ class RadianceReconstruction(nn.Module):
             token_dim=token_dim,
             norm_layer=norm_layer2 if self.patch_norm else None,
         )
+
         patch_resolution = self.patch_embedding.patch_resolution
         self.patch_resolution = patch_resolution
         norm_layer = spatial_normalization(norm_type)
@@ -66,6 +68,7 @@ class RadianceReconstruction(nn.Module):
             in_channels=token_dim,
             scale_factor=4,
         )
+
         self.n2_encoder = nn.ModuleList()
         for i_layer in range(self.num_layers):
             layer_rgb = ESTBEncoderStage(
@@ -126,7 +129,7 @@ class RadianceReconstruction(nn.Module):
             self.n2_skip_projection.append(concat_linear_rgb)
         self.n2_encoder_norm = norm_layer(self.num_features)
         self.n2_decoder_norm = norm_layer(self.token_dim)
-        self.n2_input_projection = nn.Sequential(
+        self.n2_input_projection = nn.Sequential( # 输入映射，从9通道映射到32
             spatial_projection(9, out_channels=32, kernel_size=3, bias=bias)
         )
 
@@ -161,16 +164,20 @@ class RadianceReconstruction(nn.Module):
         return (x, decoder_feature)
 
     def forward(self, vlp, intensity, transmission, lwir):
+
         rgb_fea1 = self.n2_input_projection(vlp)
         x, residual, x_downsample, rgb_encode_feature = self.encode_airlight(rgb_fea1)
         airlight, rgb_decode_feature = self.decode_airlight(x, x_downsample)
         airlight = self.decode_image_features(airlight)
         airlight = self.airlight_eh(airlight)
+
         # Scattering model: R = T * A_0 / (A_0 - I + T).
         physical_radiance = torch.clamp(
             (transmission * airlight + 1e-07) / (airlight - intensity + transmission + 1e-07),
             min=0,
             max=1,
         )
+
         radiance = self.radiance_fusion(vlp, physical_radiance, lwir, transmission)
-        return (airlight, radiance)
+
+        return (airlight, radiance) # 得到3通道的A0和R

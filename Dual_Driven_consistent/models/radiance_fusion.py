@@ -58,15 +58,19 @@ class RadianceFusion(nn.Module):
             use_bias = norm_layer.func != nn.BatchNorm2d
         else:
             use_bias = norm_layer != nn.BatchNorm2d
-        dim = 32
+
+        dim = 32 # 从3通道映射到32通道
         self.radiance_dffm = DFFM(channels, dim, norm_type=norm_type, bias=use_bias)
         self.transmission_dffm = DFFM(channels, dim, norm_type=norm_type, bias=use_bias)
-        self.radiance_eh = EH(feature_width, channels)
+
+        self.radiance_eh = EH(feature_width, channels) # 从68通道映射到3通道
+
         self.image_dgu = DGU(
             input_resolution=(patch_resolution[0], patch_resolution[1]),
             in_channels=token_dim,
             scale_factor=4,
         )
+
         self.f3_encoder = nn.ModuleList()
         for i_layer in range(self.num_layers):
             layer = ESTBEncoderStage(
@@ -159,12 +163,15 @@ class RadianceFusion(nn.Module):
         return x
 
     def forward(self, vlp, physical_radiance, lwir, transmission):
-        feature_R_hat = self.radiance_dffm(physical_radiance)
-        feature_T_hat = self.transmission_dffm(transmission)
-        lwir2 = lwir.expand(-1, 4, -1, -1)
-        cat = torch.cat([feature_R_hat, feature_T_hat, lwir2], dim=1)
+
+        feature_R_hat = self.radiance_dffm(physical_radiance) # 3->32
+        feature_T_hat = self.transmission_dffm(transmission) # 3->32
+        lwir2 = lwir.expand(-1, 4, -1, -1) # 1->4
+        cat = torch.cat([feature_R_hat, feature_T_hat, lwir2], dim=1) # 68通道，这里直接是拼接R_pa、T_VIS、I_po就数据驱动计算
+
         x_inf, residual, x_downsample, inf_encode_feature = self.encode_radiance_fusion(cat)
         x_inf2, inf_decode_feature = self.decode_radiance_fusion(x_inf, x_downsample)
         backbone_out = self.decode_image_features(x_inf2)
         radiance = self.radiance_eh(backbone_out)
-        return radiance
+
+        return radiance # 得到最后的R--3通道

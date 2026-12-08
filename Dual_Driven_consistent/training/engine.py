@@ -15,23 +15,25 @@ from models.transmission import TransmissionEstimation
 from .losses import PhysicallyConsistentReconstructionLoss
 
 
-def initialize_training_weights(module):
+def initialize_training_weights(module): # 权重初始化；
     """Apply the research training initialization before loading checkpoints."""
-    if isinstance(module, (nn.Conv2d, nn.ConvTranspose2d)):
+    if isinstance(module, (nn.Conv2d, nn.ConvTranspose2d)): # 卷积 正态分布N（0，0.02*2 ） 看情况偏置
         nn.init.normal_(module.weight, 0, 0.02)
         if module.bias is not None:
             nn.init.zeros_(module.bias)
-    if isinstance(module, nn.BatchNorm2d):
+
+    if isinstance(module, nn.BatchNorm2d): # 态分布N（1，0.02*2 ） 看情况偏置
         nn.init.normal_(module.weight, 1, 0.02)
         if module.bias is not None:
             nn.init.zeros_(module.bias)
-    if isinstance(module, nn.Linear):
+
+    if isinstance(module, nn.Linear): # Xavier uniform，bias 置零
         nn.init.xavier_uniform_(module.weight)
         if module.bias is not None:
             nn.init.zeros_(module.bias)
 
 
-def build_training_model(stage, image_size, device="cpu"):
+def build_training_model(stage, image_size, device="cpu"): # 按 stage 选模型类
     architectures = {
         "transmission": TransmissionEstimation,
         "radiance": RadianceReconstruction,
@@ -43,7 +45,7 @@ def build_training_model(stage, image_size, device="cpu"):
 
 
 def learning_rate_multiplier(epoch, schedule):
-    if schedule == "branch_decay":
+    if schedule == "branch_decay": # epoch ≤ 300 时返回 1（学习率不变）；epoch > 300 时返回 -epoch/200 + 2.5
         # MultiplicativeLR applies this factor to the current learning rate.
         return -epoch / 200 + 2.5 if epoch > 300 else 1
     if schedule == "constant":
@@ -79,13 +81,13 @@ def training_predictions(model, stage, sample):
         sample["tgi"],
     )._asdict()
 
-
+# 这里检查的是训练检查点格式，不是纯权重。如果你只有纯权重 .pth，这个函数不适用，需要自己 load_state_dict
 def load_training_checkpoint(path, expected_stage, image_size):
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if not isinstance(state, dict) or state.get("format") != "ddpcfmd-training-v1":
+    if not isinstance(state, dict) or state.get("format") != "ddpcfmd-training-v1": # format 必须是 "ddpcfmd-training-v1"
         raise ValueError("Use a checkpoint created by this public training code.")
     if state.get("stage") != expected_stage or tuple(state.get("image_size", ())) != tuple(
-        image_size
+        image_size # stage 和 image_size 匹配
     ):
         raise ValueError(
             "Checkpoint stage or input size does not match the requested model."
