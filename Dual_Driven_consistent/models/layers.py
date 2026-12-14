@@ -515,12 +515,12 @@ class WindowSelfAttention(nn.Module):
         B_, N, _ = qkv.shape # B是批次，N是窗内token数（win*win），head是注意力头数，dim/head
         qkv = qkv.reshape(B_, N, 3, self.num_heads, self.dim // self.num_heads)
         qkv = qkv.permute(2, 0, 3, 1, 4)
-        q, k, v = (qkv[0], qkv[1], qkv[2])
+        q, k, v = (qkv[0], qkv[1], qkv[2]) # B，h，N，C/h
         q = q * self.scale
-        attn = q @ k.transpose(-2, -1)
-        relative_position_bias = self.meta(self.relative_positions) # 生成距离矩阵【win，win，2】 变换成【win，win，head】
-        relative_position_bias = relative_position_bias.permute(2, 0, 1).contiguous() # 变成【head，win，win】
-        attn = attn + relative_position_bias.unsqueeze(0) # 偏置变为（1，head，win，win）加到attn（qK/根号d）上
+        attn = q @ k.transpose(-2, -1)# B，h，N，N，   N = win方
+        relative_position_bias = self.meta(self.relative_positions) # 生成距离矩阵【win方，win方，2】 变换成【win方，win方，head】
+        relative_position_bias = relative_position_bias.permute(2, 0, 1).contiguous() # 变成【head，win方，win方】
+        attn = attn + relative_position_bias.unsqueeze(0) # 偏置变为（1，head，win方，win方）加到attn（qK/根号d）上
         if attn_mask is not None: # 是否shift加mask
             attn = attn + attn_mask.unsqueeze(0)
         attn = self.softmax(attn)

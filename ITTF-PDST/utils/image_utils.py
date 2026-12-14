@@ -3,29 +3,40 @@ import numpy as np
 import cv2
 from pytorch_msssim import ssim
 
-def torchPSNR(tar_img, prd_img):
+# 计算峰值信噪比（衡量图像像素误差） 
+# 输入对应的 pre和gt图像列表 -> 限制在【0，1】计算差值 -> 计算差值的平方的均值开根号RMSE
+#  ----- psnr = -20lg(rmse) ------------
+def torchPSNR(tar_img, prd_img): 
     imdff = torch.clamp(prd_img, 0, 1) - torch.clamp(tar_img, 0, 1)
     rmse = (imdff**2).mean().sqrt()
     ps = 20*torch.log10(1/rmse)
     return ps
 
+# 计算结构相似性（衡量亮度、对比度、结构相似度）
 def torchSSIM(tar_img, prd_img):
     return ssim(tar_img, prd_img, data_range=1.0, size_average=True)
 
+# PyTorch 和 PIL 默认是 RGB 通道，而 OpenCV 是 BGR 通道 cv保存图片，并在此之前转颜色通道 RGB -> BGR
 def save_img(filepath, img):
     cv2.imwrite(filepath, cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
 
+# np格式版本的图像数据集计算PSNR，计算之前转为float类型
 def numpyPSNR(tar_img, prd_img):
     imdff = np.float32(prd_img) - np.float32(tar_img)
     rmse = np.sqrt(np.mean(imdff**2))
     ps = 20*np.log10(255/rmse)
     return ps
+
+
 import torch
+
 
 """
 The following reference from:
 https://github.com/oblime/RGB_HSV_HSL
 """
+
+# 把 RGB 图像转成 HSL ，在tensor数据格式下进行转换，转换前后都是tensor
 def rgb2hsl_torch(rgb: torch.Tensor) -> torch.Tensor:
     cmax, cmax_idx = torch.max(rgb, dim=1, keepdim=True)
     cmin = torch.min(rgb, dim=1, keepdim=True)[0]
@@ -49,7 +60,7 @@ def rgb2hsl_torch(rgb: torch.Tensor) -> torch.Tensor:
     hsl_s[hsl_l_l0_5] = ((cmax - cmin) / (- hsl_l * 2. + 2.))[hsl_l_l0_5]
     return torch.cat([hsl_h, hsl_s, hsl_l], dim=1)
 
-
+# RGB转HSV
 def rgb2hsv_torch(rgb: torch.Tensor) -> torch.Tensor:
     cmax, cmax_idx = torch.max(rgb, dim=1, keepdim=True)
     cmin = torch.min(rgb, dim=1, keepdim=True)[0]
@@ -65,7 +76,7 @@ def rgb2hsv_torch(rgb: torch.Tensor) -> torch.Tensor:
     hsv_v = cmax
     return torch.cat([hsv_h, hsv_s, hsv_v], dim=1)
 
-
+# HSV转RGB
 def hsv2rgb_torch(hsv: torch.Tensor) -> torch.Tensor:
     hsv_h, hsv_s, hsv_l = hsv[:, 0:1], hsv[:, 1:2], hsv[:, 2:3]
     _c = hsv_l * hsv_s
@@ -84,7 +95,7 @@ def hsv2rgb_torch(hsv: torch.Tensor) -> torch.Tensor:
     rgb += _m
     return rgb
 
-
+# HSL转RGB
 def hsl2rgb_torch(hsl: torch.Tensor) -> torch.Tensor:
     hsl_h, hsl_s, hsl_l = hsl[:, 0:1], hsl[:, 1:2], hsl[:, 2:3]
     _c = (-torch.abs(hsl_l * 2. - 1.) + 1) * hsl_s

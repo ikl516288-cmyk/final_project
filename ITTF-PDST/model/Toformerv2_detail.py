@@ -8,45 +8,60 @@ import torch.nn.functional as F
 import matplotlib.pyplot as plt
 import os
 from pytorch_msssim import ssim
+
+
 # CF-Mlp
-class Mlp(nn.Module):
+# 24年oe论文里的CF-MLP部分 也是多通道融合里的CPRC 1*1卷积从in_f 到 hid_f + PReLU + 1*1卷积hid_f 到 out_f
+class Mlp(nn.Module):  # 即论文中的 CF-MLP
     def __init__(self, in_features, hidden_features=None, out_features=None):
         super().__init__()
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
-        self.mlp = nn.Sequential(
-            nn.Conv2d(in_features, hidden_features, 1),
+        self.mlp = nn.Sequential(  
+            nn.Conv2d(in_features, hidden_features, 1), # 1*1卷积
             nn.PReLU(),
-            nn.Conv2d(hidden_features, out_features, 1)
+            nn.Conv2d(hidden_features, out_features, 1) # 1*1卷积
         )
 
     def forward(self, x):
         return self.mlp(x)
 
+# 计算窗口内每个像素之间的相对坐标差，用于生成位置偏置，并且变换后sign（x）+lg（1+|x|）返回
 def get_relative_positions(window_size):
-    coords_h = torch.arange(window_size)
+    coords_h = torch.arange(window_size) # 生成序列 [0,1,...,win-1]
     coords_w = torch.arange(window_size)
 
-    coords = torch.stack(torch.meshgrid([coords_h, coords_w]))  # 2, Wh, Ww
-    coords_flatten = torch.flatten(coords, 1)  # 2, Wh*Ww
-    relative_positions = coords_flatten[:, :, None] - coords_flatten[:, None, :]  # 2, Wh*Ww, Wh*Ww
-    relative_positions = relative_positions.permute(1, 2, 0).contiguous()  # Wh*Ww, Wh*Ww, 2
-    relative_positions_log = torch.sign(relative_positions) * torch.log(1. + relative_positions.abs())
+    coords = torch.stack(torch.meshgrid([coords_h, coords_w]))  # meshgrid()生成坐标矩阵win*win=N，然后叠在一起 变成[2,N,N]
+
+    coords_flatten = torch.flatten(coords, 1)  # 展平变成【2，N*N】 ，第 0 行（所有点的行坐标）[0,0,...,0,1,1,...,1,...,...,win-1,win-1,...]
+                                                                # 第 1 行（所有点的列坐标）[0,1,...,win-1,0,1,...,...]
+
+     #  (2,N,1) - (2,1,N)  计算两两之间的相对坐标差 [2,N,N] ,[0/1, i, j] = 第 i 个点相对于第 j 个点的行/列差                      
+    relative_positions = coords_flatten[:, :, None] - coords_flatten[:, None, :]  
+
+    relative_positions = relative_positions.permute(1, 2, 0).contiguous()  # （N，N，2）
+    relative_positions_log = torch.sign(relative_positions) * torch.log(1. + relative_positions.abs()) # sign（x）+lg（1+|x|）
 
     return relative_positions_log
 
+
+# 下面分割的逆过程，恢复到（B，W，H，C） 
 def window_reverse(windows, window_size, H, W):
     B = int(windows.shape[0] / (H * W / window_size / window_size))
     x = windows.view(B, H // window_size, W // window_size, window_size, window_size, -1)
     x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(B, H, W, -1)
     return x
 
+
+# 输入：B, H, W, C 的特征图  ,把大图切分成 N  个小窗口,把窗口内的二维像素拉平成一维序列最后是（B*N，w^2,C）
 def window_partition(x, window_size):
     B, H, W, C = x.shape
-    x = x.view(B, H // window_size, window_size, W // window_size, window_size, C)
-    windows = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size**2, C)
+    x = x.view(B, H // window_size, window_size, W // window_size, window_size, C)  # （B,H/w,w,W/w,w,C）,其中H/w * W/w=N，是窗口数
+    windows = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, window_size**2, C)  # （B*N，w^2,C）
     return windows
 
+
+# 对输入的序列（B，N，C）进行窗口注意力计算，使用shift，其中N是窗口数，没有使用attn_mask?
 class WindowAttention(nn.Module):
     def __init__(self, dim, window_size, num_heads):
         super().__init__()
@@ -69,22 +84,24 @@ class WindowAttention(nn.Module):
     def forward(self, qkv):
         B_, N, _ = qkv.shape
 
-        qkv = qkv.reshape(B_, N, 3, self.num_heads, self.dim // self.num_heads).permute(2, 0, 3, 1, 4)
+        qkv = qkv.reshape(B_, N, 3, self.num_heads, self.dim // self.num_heads).permute(2, 0, 3, 1, 4) # （3，B，h，N，C/h），N是总窗口数？
 
         q, k, v = qkv[0], qkv[1], qkv[2]  # make torchscript happy (cannot use tensor as tuple)
 
         q = q * self.scale
         attn = (q @ k.transpose(-2, -1))
 
-        relative_position_bias = self.meta(self.relative_positions)
-        relative_position_bias = relative_position_bias.permute(2, 0, 1).contiguous()  # nH, Wh*Ww, Wh*Ww
-        attn = attn + relative_position_bias.unsqueeze(0)
+        relative_position_bias = self.meta(self.relative_positions) # 对相对位置矩阵再学习变换，映射成h个头的相对位置偏移
+        relative_position_bias = relative_position_bias.permute(2, 0, 1).contiguous()  # （h，win^2,win^2）
+        attn = attn + relative_position_bias.unsqueeze(0) # 刚刚qk/根号d加上mask
 
-        attn = self.softmax(attn)
+        attn = self.softmax(attn) 
 
-        x = (attn @ v).transpose(1, 2).reshape(B_, N, self.dim)
+        x = (attn @ v).transpose(1, 2).reshape(B_, N, self.dim) # (B,N,C)
         return x
 
+
+# 用输入特征自身的统计特性（均值和标准差）来动态决定归一化的缩放和平移参数
 class RLN(nn.Module):
     def __init__(self, dim, eps=1e-5, detach_grad=False):
         super(RLN, self).__init__()
@@ -102,18 +119,21 @@ class RLN(nn.Module):
         trunc_normal_(self.meta2.weight, std=.02)
         nn.init.constant_(self.meta2.bias, 0)
     def forward(self, input):
-        mean = torch.mean(input, dim=(1, 2, 3), keepdim=True)
+        # 在穿雾场景下，图像的整体偏亮（均值大）和对比度差（方差小）正是雾浓度（OT）的直接体现
+        mean = torch.mean(input, dim=(1, 2, 3), keepdim=True) # 计算当前输入特征图的全局均值 mean 和标准差 std
         std = torch.sqrt((input - mean).pow(2).mean(dim=(1, 2, 3), keepdim=True) + self.eps)
 
-        normalized_input = (input - mean) / std
+        normalized_input = (input - mean) / std #用标准的mean和stad得到归一化之后的input
 
-        if self.detach_grad:
+        if self.detach_grad: # 对 std 和 mean 进行映射，得到 rescale 和 rebias，并且考虑要不要把mean和std加入梯度计算。？。
             rescale, rebias = self.meta1(std.detach()), self.meta2(mean.detach())
-        else:
+        else: # 网络会根据当前雾的厚度，动态生成一套最适合当前场景的归一化系数
             rescale, rebias = self.meta1(std), self.meta2(mean)
 
         out = normalized_input * self.weight + self.bias
-        return out, rescale, rebias
+        return out, rescale, rebias  #out 是归一化后的特征，rescale 和 rebias 会被传递到外部的SwinTransformerBlock 用于后续的“反归一化”
+
+
 
 # DSC-MHSA
 class SwinTransformerBlock(nn.Module):
@@ -142,12 +162,13 @@ class SwinTransformerBlock(nn.Module):
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
-        self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim)
+        self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim) # MLP是1*1卷积+PReLu+1*1卷积
 
         if self.shift_size > 0:
             # calculate attention mask for SW-MSA
             H, W = self.input_resolution
             img_mask = torch.zeros((1, H, W, 1))  # 1 H W 1
+            # 行列分三段 从 0 到 H-window_size || 从 H-window_size 到 H-shift_size || 从 H-shift_size 到 H
             h_slices = (slice(0, -self.window_size),
                         slice(-self.window_size, -self.shift_size),
                         slice(-self.shift_size, None))
@@ -198,22 +219,22 @@ class SwinTransformerBlock(nn.Module):
         # assert L == H * W, "input feature has wrong size"
 
         x = x.view(B, H, W, C)
-        x = x.permute(0, 3, 1, 2)
-        shortcut = x
-        x, rescale, rebias = self.norm1(x)
+        x = x.permute(0, 3, 1, 2) # （B，C，H，W）
+        shortcut = x # 跳跃连接
+        x, rescale, rebias = self.norm1(x) # 经过标准化的x然后加上可学习的全权重和偏置和经过可学习的变换后的mean和std
 
-        B, C, H, W = x.shape
-        V = self.V(x)
+        B, C, H, W = x.shape # 窗内进行注意力处理
+        V = self.V(x)   # K Q V都是（B，C，H，W）
         QK = self.QK(x)
         QKV = torch.cat([QK, V], dim=1)
 
         # cyclic shift
         shifted_QKV = self.check_size(QKV, self.shift_size > 0)
-        Ht, Wt = shifted_QKV.shape[2:]
+        Ht, Wt = shifted_QKV.shape[2:] # 填充之后的H W
 
         # partition windows
-        shifted_QKV = shifted_QKV.permute(0, 2, 3, 1)
-        qkv = window_partition(shifted_QKV, self.window_size)  # nW*B, window_size**2, C
+        shifted_QKV = shifted_QKV.permute(0, 2, 3, 1) # （B，H，W，C）
+        qkv = window_partition(shifted_QKV, self.window_size)  # nW*B, window_size**2, 3C ？
 
         attn_windows = self.attn(qkv)
 
@@ -222,23 +243,24 @@ class SwinTransformerBlock(nn.Module):
 
         # reverse cyclic shift
         out = shifted_out[:, self.shift_size:(self.shift_size + H), self.shift_size:(self.shift_size + W), :]
-        attn_out = out.permute(0, 3, 1, 2)
+        attn_out = out.permute(0, 3, 1, 2) #（B，C，H，W）
 
-        conv_out = self.conv(V)
+        conv_out = self.conv(V) #（B，C，H，W）
 
         addition = conv_out + attn_out
 
+        #  压缩成 (B, C, 1, 1)，得到一个表示“全局特征响应”的向量
         weight = F.avg_pool2d(addition, addition.size()[2:]).view(addition.size(0), addition.size(1), 1, 1)
-        weight = self.softmax(weight)
+        weight = self.softmax(weight) # 得到B，C通道的权重
 
         x = self.pointwise_conv1(addition) * weight + self.pointwise_conv2(addition) * (1 - weight)
 
 
-        x = x * rescale + rebias
-        x = shortcut + x
+        x = x * rescale + rebias # 由归一化的x返回到原始
+        x = shortcut + x # 残差连接
 
-        shortcut = x
-        x, rescale, rebias = self.norm2(x)
+        shortcut = x 
+        x, rescale, rebias = self.norm2(x)  
         x = self.mlp(x)
         x = x * rescale + rebias
         x = shortcut + x
@@ -253,21 +275,21 @@ class SwinTransformerBlock(nn.Module):
 
 
 
-
+# 输入的是（B，H*W=L，C），经过patch=2的2*2抽取四个子集然后在第三个通道维度合并之后再降维为一半，输出（B，H/2 * W/2，2C）
 class PatchMerging(nn.Module):
     def __init__(self, input_resolution, dim, norm_layer=nn.LayerNorm):
         super().__init__()
         self.input_resolution = input_resolution
         self.dim = dim
-        self.reduction = nn.Linear(4 * dim, 2 * dim, bias=False)
-        self.norm = nn.LayerNorm(4*dim)
+        self.reduction = nn.Linear(4 * dim, 2 * dim, bias=False) # 通道数降维，4C -> 2C
+        self.norm = nn.LayerNorm(4*dim) # 在4C维度上LN
 
     def forward(self, x):
         """
         x: B, H*W, C
         """
         H, W = self.input_resolution
-        B, L, C = x.shape
+        B, L, C = x.shape # 输入的是（B，H*W，C）
         assert L == H * W, "input feature has wrong size"
         assert H % 2 == 0 and W % 2 == 0, f"x size ({H}*{W}) are not even."
 
@@ -291,13 +313,15 @@ class PatchMerging(nn.Module):
 
 
 # MultiUP & BAF Subnet
+# 输入(B,H,W,C)，如果scale是2，输出（B，2H*2W，C/2），如果scale是2，输出（B，2H，2W，C）
+# 两种方法上采样，pixel和双线性差值，得到B，2H，2W，C/2，合并为B，2H，2W，C，然后映射为2通道作为权重加权得到B，2H，2W，C/2
 class UpSample(nn.Module):
     def __init__(self, input_resolution, in_channels, scale_factor):
         super(UpSample, self).__init__()
         self.input_resolution = input_resolution
         self.factor = scale_factor
         if self.factor == 2:
-            self.gate = nn.Conv2d(in_channels, 2, 3, 1, 1, bias=True)
+            self.gate = nn.Conv2d(in_channels, 2, 3, 1, 1, bias=True) # C->2
             self.conv = nn.Conv2d(in_channels, in_channels//2, 1, 1, 0, bias=False)
             self.up_p = nn.Sequential(nn.Conv2d(in_channels, 2*in_channels, 1, 1, 0, bias=False),
                                       nn.PReLU(),
@@ -336,17 +360,17 @@ class UpSample(nn.Module):
         B, L, C = x.shape
         x = x.view(B, H, W, C)  # B, H, W, C
         x = x.permute(0, 3, 1, 2)  # B, C, H, W
-        x_p = self.up_p(x)  # pixel shuffle
-        x_b = self.up_b(x)  # bilinear
+        x_p = self.up_p(x)  # pixel shuffle    B，C/2，2H，2W
+        x_b = self.up_b(x)  # bilinear        B，C/2，2H，2W
 
-        gates = self.gate(torch.cat((x_p, x_b), dim=1))
-        gated_y = x_p * gates[:, [0], :, :] + x_b * gates[:, [1], :, :]
+        gates = self.gate(torch.cat((x_p, x_b), dim=1)) # B，C，2H，2W  -> B，2，2H，2W 作为权重 
+        gated_y = x_p * gates[:, [0], :, :] + x_b * gates[:, [1], :, :] #  B，C/2，2H，2W
         if self.factor == 4:
-            gated_y = self.conv(gated_y)
+            gated_y = self.conv(gated_y) # B，C，2H，2W
 
-        out = gated_y.permute(0, 2, 3, 1)  # B, H, W, C
+        out = gated_y.permute(0, 2, 3, 1)  # 如果是4，那么输出B, 2H, 2W, C，如果是2，那么输出B, 2H, 2W, C/2
         if self.factor == 2:
-            out = out.view(B, -1, C // 2)
+            out = out.view(B, -1, C // 2) # B，2H*2W，C/2
 
         return out
 
@@ -436,6 +460,7 @@ class BasicLayer_up(nn.Module):
         return x
 
 
+# 输入（B，in_C，H，W）经过卷积和维度变换变成(B,H/4 *W/4,emd_C)
 class PatchEmbed(nn.Module):
     def __init__(self, img_size=224, patch_size=4, in_chans=3, embed_dim=96, norm_layer=None):
         super().__init__()
@@ -450,7 +475,7 @@ class PatchEmbed(nn.Module):
         self.in_chans = in_chans
         self.embed_dim = embed_dim
 
-        self.proj = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size)
+        self.proj = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size) # padding=0，实现卷积后尺寸为H/p，W/p
         if norm_layer is not None:
             self.norm = norm_layer(embed_dim)
         else:
@@ -461,7 +486,7 @@ class PatchEmbed(nn.Module):
         # FIXME look at relaxing size constraints
         # assert H == self.img_size[0] and W == self.img_size[1], \
         #    f"Input image size ({H}*{W}) doesn't match model ({self.img_size[0]}*{self.img_size[1]})."
-        x = self.proj(x).flatten(2).transpose(1, 2)  # B Ph*Pw C
+        x = self.proj(x).flatten(2).transpose(1, 2)  # （B，in_C，H，W） -> (B,emd_C,H/4,W/4) -> (B,H/4 *W/4,emd_C)
         if self.norm is not None:
             x = self.norm(x)
         return x
@@ -628,13 +653,15 @@ class Toformerv2(nn.Module):
         return x
 
     def forward(self, x):
-        x = self.conv_first(x)
+        x = self.conv_first(x) # 3通道 -> 96通道 尺寸不变 3*3卷积
         x, residual, x_downsample = self.forward_features(x)
         x = self.forward_up_features(x, x_downsample)
         x = self.up_x4(x)
         out = self.output(x)
         # x = x + residual
         return out
+
+
 
 class Combined_loss(nn.Module):
     def __init__(self, w):
@@ -659,6 +686,8 @@ class Combined_loss(nn.Module):
         L1loss = self.l1(pre, GT)
         loss = L1loss+self.w*Ssim_loss+L_loss
         return loss
+
+
 
 if __name__ == '__main__':
     height = 64
