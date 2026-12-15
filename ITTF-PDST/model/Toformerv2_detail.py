@@ -89,15 +89,15 @@ class WindowAttention(nn.Module):
         q, k, v = qkv[0], qkv[1], qkv[2]  # make torchscript happy (cannot use tensor as tuple)
 
         q = q * self.scale
-        attn = (q @ k.transpose(-2, -1))
+        attn = (q @ k.transpose(-2, -1)) # B，h，N，N
 
         relative_position_bias = self.meta(self.relative_positions) # 对相对位置矩阵再学习变换，映射成h个头的相对位置偏移
         relative_position_bias = relative_position_bias.permute(2, 0, 1).contiguous()  # （h，win^2,win^2）
-        attn = attn + relative_position_bias.unsqueeze(0) # 刚刚qk/根号d加上mask
+        attn = attn + relative_position_bias.unsqueeze(0) # 刚刚qk/根号d加上mask # B，h，N，N
 
         attn = self.softmax(attn) 
 
-        x = (attn @ v).transpose(1, 2).reshape(B_, N, self.dim) # (B,N,C)
+        x = (attn @ v).transpose(1, 2).reshape(B_, N, self.dim) # （B，h，N，C/h） - > (B,N,C)
         return x
 
 
@@ -672,19 +672,19 @@ class Combined_loss(nn.Module):
 
 
     def forward(self, pre, GT):
-        output_gray = pre.mean(dim=1, keepdim=True)
+        output_gray = pre.mean(dim=1, keepdim=True) # 提取了预测图和真实图的灰度图 mean(dim=1)，3通道取均值
         target_gray = GT.mean(dim=1, keepdim=True)
-        output_gray = (output_gray * 255).type(torch.int)
+        output_gray = (output_gray * 255).type(torch.int) # 转为 0-255 的整数
         target_gray = (target_gray * 255).type(torch.int)
-        Npre = torch.histc(output_gray, bins=256, min=0, max=255)
+        Npre = torch.histc(output_gray, bins=256, min=0, max=255) # 统计两张图的像素直方图
         Ngt = torch.histc(target_gray, bins=256, min=0, max=255)
-        L_loss = torch.sum((Npre - Ngt) ** 2)
+        L_loss = torch.sum((Npre - Ngt) ** 2) # 计算这两个直方图的平方误差
         L_loss = L_loss / (output_gray.size(0) * output_gray.size(2) * output_gray.size(3))
         L_loss = L_loss / (256 ** 2)
         L_loss = self.w*L_loss
         Ssim_loss=1-ssim(pre, GT, data_range=1, size_average=True)
         L1loss = self.l1(pre, GT)
-        loss = L1loss+self.w*Ssim_loss+L_loss
+        loss = L1loss+self.w*Ssim_loss+L_loss # L1像素级绝对误差，SSIM约束损失，直方图损失
         return loss
 
 
