@@ -173,11 +173,13 @@ class RadianceReconstruction(nn.Module):
         airlight = self.airlight_eh(airlight)
 
         # Scattering model: R = T * A_0 / (A_0 - I + T).
-        physical_radiance = torch.clamp(
-            (transmission * airlight + 1e-07) / (airlight - intensity + transmission + 1e-07),
-            min=0,
-            max=1,
-        )
+        with torch.autocast(device_type=vlp.device.type, enabled=False):
+            physical_radiance = torch.clamp(
+                (transmission.float() * airlight.float() + 1e-07)
+                / (airlight.float() - intensity.float() + transmission.float() + 1e-07),
+                min=0,
+                max=1,
+            )
 
         radiance = self.radiance_fusion(vlp, physical_radiance, lwir, transmission)
 

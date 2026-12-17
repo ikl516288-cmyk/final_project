@@ -98,3 +98,27 @@ DFFM、普通卷积模块	 (B,C,H,W)	    InstanceNorm2d / BatchNorm2d
 
 
 
+============================= CHANGE 2 =====================================
+
+1 -- 使用AMP精度？物理模型计算的时候还是FP32，然后断点训练修改，改到输入缩放到240*320，最后可以batch=6
+
+2 -- 在训练代码中加入 每十轮就运训一次验证，保存best_checkpoint
+
+现在可以使用 240×320 输入，从已有检查点继续训练，并保留检查点中的模型、Adam 优化器、学习率调度器和轮次状态。
+- [training/engine.py (line 90)](F:/Classes/Final_Project/my_project/Dual_Driven_consistent/training/engine.py:90) 
+允许恢复时更改图像尺寸，并严格检查模型权重形状；优化器、损失和学习率设置仍需与检查点一致。启用 AMP 后，检查点还会保存和恢复缩放器状态。
+
+- [train.py (line 44)](F:/Classes/Final_Project/my_project/Dual_Driven_consistent/train.py:44) 增加了 --amp 参数。
+
+- [models/transmission.py (line 387)](F:/Classes/Final_Project/my_project/Dual_Driven_consistent/models/transmission.py:387) 
+和 [models/radiance.py (line 176)](F:/Classes/Final_Project/my_project/Dual_Driven_consistent/models/radiance.py:176)
+ 将物理公式计算保持在 FP32；训练损失也以 FP32 计算。
+
+- [README.md (line 116)](F:/Classes/Final_Project/my_project/Dual_Driven_consistent/README.md:116) 
+补充了调整尺寸后恢复训练和启用 AMP 的说明。
+
+- configs/transmission.json 原本已经设置为 [240, 320]，所以无需修改该文件。可以用 --resume 指向第 70 轮检查点，
+并加上 --amp 开始混合精度训练。
+
+AMP 通常能减少激活占用的显存，速度提升取决于显卡型号和算子；无法保证验证性能与原分辨率完全相同，因为较小输入会丢失部分图像细节。
+建议比较验证集结果。此前的 FP32 检查点没有 AMP 缩放器状态，因此首次以 AMP 恢复时会初始化一个新的缩放器，模型、优化器和调度器状态仍会恢复。

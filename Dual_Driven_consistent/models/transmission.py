@@ -384,12 +384,13 @@ class TransmissionEstimation(nn.Module):
         transmission_dop = self.transmission_dop_eh(backbone_out1)
 
         # Polarization model: T = (I * P - I * P_A) / (P_T - P_A).
-        physical_transmission = torch.clamp(
-            (polarization_difference - intensity * airlight_dop)
-            / (transmission_dop - airlight_dop + 1e-07),
-            min=0,
-            max=1,
-        )
+        with torch.autocast(device_type=vlp.device.type, enabled=False):
+            physical_transmission = torch.clamp(
+                (polarization_difference.float() - intensity.float() * airlight_dop.float())
+                / (transmission_dop.float() - airlight_dop.float() + 1e-07),
+                min=0,
+                max=1,
+            )
         cat2 = torch.cat([physical_transmission, tgi_transmission], dim=1)
 
         feature2 = self.dffm(cat2) # 1×1 降维整合 → 3×3 局部上下文 → 1×1 调整输出

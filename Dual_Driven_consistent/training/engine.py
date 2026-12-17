@@ -8,11 +8,13 @@ from pathlib import Path
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from models import DDPCFMD
 from models.radiance import RadianceReconstruction
 from models.transmission import TransmissionEstimation
 from .losses import PhysicallyConsistentReconstructionLoss
+from val import image_psnr, image_ssim, read_rgb_target
 
 
 # 训练模型中 卷积 BN linear 权重初始化
@@ -91,11 +93,12 @@ def load_training_checkpoint(path, expected_stage, image_size):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(state, dict) or state.get("format") != "ddpcfmd-training-v1": # format 必须是 "ddpcfmd-training-v1"
         raise ValueError("Use a checkpoint created by this public training code.")
-    if state.get("stage") != expected_stage or tuple(state.get("image_size", ())) != tuple(
-        image_size # stage 和 image_size 匹配
-    ):
-        raise ValueError(
-            "Checkpoint stage or input size does not match the requested model."
+    if state.get("stage") != expected_stage:
+        raise ValueError("Checkpoint stage does not match the requested model.")
+    if tuple(state.get("image_size", ())) != tuple(image_size):
+        print(
+            f"Checkpoint input size {state.get('image_size')} -> {list(image_size)}. "
+            "Model weights will be checked strictly."
         )
     return state
 
@@ -117,12 +120,20 @@ def initialize_joint_training(
 class DDPCFMDTrainer:
     """Optimize one training stage and save its latest checkpoint."""
 
-    def __init__(self, model, stage, data_loader, config, device, output_dir, resume=None):
+    def __init__(
+        self, model, stage, data_loader, config, device, output_dir, resume=None,
+        amp=False, validation_loader=None, initial_best=None,
+    ):
         check_training_config(config, stage)
         self.device = torch.device(device)
         self.model = model.to(self.device)
+        if amp and self.device.type != "cuda":
+            raise ValueError("AMP training requires a CUDA device.")
+        self.amp = amp
+        self.scaler = torch.amp.GradScaler("cuda", enabled=amp)
         self.stage = stage
         self.data_loader = data_loader
+        self.validation_loader = validation_loader
         self.config = config
         self.loss = PhysicallyConsistentReconstructionLoss(stage, config["loss_weights"])
         self.optimizer = torch.optim.Adam(self.model.parameters(), **config["optimizer"])
@@ -143,6 +154,16 @@ class DDPCFMDTrainer:
         }
         self.output_dir = Path(output_dir)
         self.checkpoint_path = self.output_dir / f"{stage}-last.pth"
+        self.best_validation = {
+            "psnr": None,
+            "psnr_epoch": None,
+            "ssim": None,
+            "ssim_epoch": None,
+            "checkpoint_epoch": None,
+        }
+        if initial_best is not None:
+            self.best_validation.update(initial_best)
+        self.resumed_state = None
         self.start_epoch = 1
         if self.checkpoint_path.exists() and (
             resume is None or Path(resume).resolve() != self.checkpoint_path.resolve()
@@ -153,6 +174,27 @@ class DDPCFMDTrainer:
         if resume is not None:
             self.resume_training(resume)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        if self.best_validation["checkpoint_epoch"] is not None and self.resumed_state:
+            best_path = self.best_checkpoint_path(self.best_validation["checkpoint_epoch"])
+            if not best_path.exists():
+                self.resumed_state["best_validation"] = self.best_validation.copy()
+                self._write_checkpoint(best_path, self.resumed_state)
+
+    def best_checkpoint_path(self, epoch):
+        return self.output_dir / f"{self.stage}-epoch_{epoch:03d}_best.pth"
+
+    @staticmethod
+    def _write_checkpoint(path, state):
+        descriptor, temporary = tempfile.mkstemp(
+            dir=path.parent, prefix="checkpoint-", suffix=".tmp"
+        )
+        os.close(descriptor)
+        try:
+            torch.save(state, temporary)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
     def resume_training(self, path):
         state = load_training_checkpoint(path, self.stage, self.config["image_size"])
@@ -163,6 +205,12 @@ class DDPCFMDTrainer:
         self.model.load_state_dict(state["model"], strict=True)
         self.optimizer.load_state_dict(state["optimizer"])
         self.lr_scheduler.load_state_dict(state["lr_scheduler"])
+        if self.amp and state.get("grad_scaler"):
+            self.scaler.load_state_dict(state["grad_scaler"])
+        self.resumed_state = state
+        saved_best = state.get("best_validation")
+        if isinstance(saved_best, dict):
+            self.best_validation.update(saved_best)
         self.start_epoch = state["epoch"] + 1
         if self.start_epoch > self.config["epochs"]:
             raise ValueError(
@@ -178,12 +226,16 @@ class DDPCFMDTrainer:
                 for name, value in sample.items()
             }
             self.optimizer.zero_grad(set_to_none=True)
-            predictions = training_predictions(self.model, self.stage, sample)
+            with torch.autocast(device_type=self.device.type, enabled=self.amp):
+                predictions = training_predictions(self.model, self.stage, sample)
+            # Compute the reconstruction losses in FP32.
+            predictions = {name: value.float() for name, value in predictions.items()}
             loss = self.loss(predictions, sample)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Non-finite training loss at epoch {epoch}.")
-            loss.backward()
-            self.optimizer.step()
+            self.scaler.scale(loss).backward()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
             batch_size = sample["vlp"].shape[0]
             loss_sum += loss.detach().item() * batch_size
             sample_count += batch_size
@@ -192,7 +244,60 @@ class DDPCFMDTrainer:
         self.lr_scheduler.step()
         return loss_sum / sample_count
 
-    def save_training_checkpoint(self, epoch):
+    def validate(self):
+        if self.validation_loader is None:
+            return None
+        target_field = "transmission" if self.stage == "transmission" else "radiance"
+        target_folder = "T" if self.stage == "transmission" else "R"
+        previous_mode = self.model.training
+        self.model.eval()
+        psnr_values, ssim_values = [], []
+        with torch.inference_mode():
+            for sample in self.validation_loader:
+                name = sample["name"][0]
+                sample = {
+                    key: value.to(self.device) if isinstance(value, torch.Tensor) else value
+                    for key, value in sample.items()
+                }
+                with torch.autocast(device_type=self.device.type, enabled=self.amp):
+                    predictions = training_predictions(self.model, self.stage, sample)
+                prediction = predictions[target_field][0].float().clamp(0, 1)
+                target_path = (
+                    self.validation_loader.dataset.data_root
+                    / target_folder
+                    / f"{name}.png"
+                )
+                target, original_size = read_rgb_target(target_path)
+                prediction = F.interpolate(
+                    prediction.unsqueeze(0), size=original_size, mode="bilinear",
+                    align_corners=False,
+                )[0].cpu()
+                psnr_values.append(image_psnr(prediction, target))
+                ssim_values.append(image_ssim(prediction, target))
+        self.model.train(previous_mode)
+        if not psnr_values:
+            raise ValueError("No validation samples were loaded.")
+        return {
+            "psnr": sum(psnr_values) / len(psnr_values),
+            "ssim": sum(ssim_values) / len(ssim_values),
+        }
+
+    def save_training_checkpoint(self, epoch, validation=None):
+        improved_psnr = validation is not None and (
+            self.best_validation["psnr"] is None
+            or validation["psnr"] > self.best_validation["psnr"]
+        )
+        improved_ssim = validation is not None and (
+            self.best_validation["ssim"] is None
+            or validation["ssim"] > self.best_validation["ssim"]
+        )
+        if improved_psnr:
+            self.best_validation["psnr"] = validation["psnr"]
+            self.best_validation["psnr_epoch"] = epoch
+            self.best_validation["checkpoint_epoch"] = epoch
+        if improved_ssim:
+            self.best_validation["ssim"] = validation["ssim"]
+            self.best_validation["ssim_epoch"] = epoch
         state = {
             "format": "ddpcfmd-training-v1",
             "stage": self.stage,
@@ -202,27 +307,43 @@ class DDPCFMDTrainer:
             "optimizer": self.optimizer.state_dict(),
             "lr_scheduler": self.lr_scheduler.state_dict(),
             "training_options": self.training_options,
+            "grad_scaler": self.scaler.state_dict(),
+            "best_validation": self.best_validation.copy(),
         }
-        descriptor, temporary = tempfile.mkstemp(
-            dir=self.output_dir, prefix="checkpoint-", suffix=".tmp"
-        )
-        os.close(descriptor)
-        try:
-            torch.save(state, temporary)
-            os.replace(temporary, self.checkpoint_path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        self._write_checkpoint(self.checkpoint_path, state)
+        if improved_psnr:
+            best_path = self.best_checkpoint_path(epoch)
+            self._write_checkpoint(best_path, state)
+            for old_path in self.output_dir.glob(f"{self.stage}-epoch_*_best.pth"):
+                if old_path != best_path:
+                    old_path.unlink()
 
     def train(self):
         final_loss = None
         for epoch in range(self.start_epoch, self.config["epochs"] + 1):
             final_loss = self.train_epoch(epoch)
-            print(
-                f"{self.stage} | epoch {epoch}/{self.config['epochs']} | training loss {final_loss:.6f}"
-            )
             if epoch % self.config["save_every"] == 0 or epoch == self.config["epochs"]:
-                self.save_training_checkpoint(epoch)
+                validation = self.validate()
+                self.save_training_checkpoint(epoch, validation)
+                message = (
+                    f"{self.stage} | epoch {epoch}/{self.config['epochs']} | "
+                    f"training loss {final_loss:.6f}"
+                )
+                if validation is not None:
+                    message += (
+                        f" | validation PSNR {validation['psnr']:.4f} dB"
+                        f" | SSIM {validation['ssim']:.6f}"
+                        f" | best PSNR {self.best_validation['psnr']:.4f} dB"
+                        f" (epoch {self.best_validation['psnr_epoch']})"
+                        f" | best SSIM {self.best_validation['ssim']:.6f}"
+                        f" (epoch {self.best_validation['ssim_epoch']})"
+                    )
+                print(message)
+            else:
+                print(
+                    f"{self.stage} | epoch {epoch}/{self.config['epochs']} | "
+                    f"training loss {final_loss:.6f}"
+                )
         return final_loss
 
 

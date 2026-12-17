@@ -113,9 +113,26 @@ python train.py --stage joint --data-root PATH_TO_TRAIN_DATA --transmission-weig
 
 
 Training saves `<stage>-last.pth` every `save_every` epochs and at the final
-epoch. To resume an interrupted run, keep the same configuration and provide
-`--resume`. To extend a completed run, increase `epochs` to the desired total;
-keep the optimizer, loss, and scheduler settings unchanged:
+epoch. To resume an interrupted run, provide `--resume`. The input size may be
+changed
+when resuming, provided the model parameter shapes remain compatible. This model
+keeps its attention window size fixed, and its learned weights do not depend on
+the full image dimensions. For example, edit `configs/transmission.json` to use
+`"image_size": [240, 320]` and run:
+
+```bash
+python train.py --stage transmission --data_root PATH_TO_TRAIN_DATA --output_dir outputs/transmission --resume outputs/transmission/transmission-last.pth
+```
+
+The checkpoint restores model, Adam, scheduler, and epoch state. Keep the
+optimizer, loss, and scheduler settings unchanged, and increase `epochs` above
+the saved epoch to continue training. A smaller input uses less image detail and
+can affect final performance, so compare validation results for your dataset.
+AMP can be enabled on CUDA with `--amp`.
+It uses mixed precision for neural network operations while keeping physical
+formula calculations and reconstruction losses in FP32. AMP scaler state is
+saved and restored for AMP checkpoints. A checkpoint created before AMP has no
+scaler state, so an AMP resume starts with a fresh scaler.
 
 ```bash
 python train.py --stage joint --data-root PATH_TO_TRAIN_DATA --output-dir outputs/joint --resume outputs/joint/joint-last.pth
