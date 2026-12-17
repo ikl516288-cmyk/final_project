@@ -126,10 +126,16 @@ class DDPCFMDTrainer:
         self.config = config
         self.loss = PhysicallyConsistentReconstructionLoss(stage, config["loss_weights"])
         self.optimizer = torch.optim.Adam(self.model.parameters(), **config["optimizer"])
-        self.lr_scheduler = torch.optim.lr_scheduler.MultiplicativeLR(
-            self.optimizer,
-            lr_lambda=partial(learning_rate_multiplier, schedule=config["lr_schedule"]),
+
+        # ------------- change1 原先的学习率方法MultiplicativeLR是每次相乘 LambdaLR才是使用返回值作为每次更新的学习率 ---------
+        self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+                self.optimizer,
+                lr_lambda=partial(learning_rate_multiplier,schedule=config["lr_schedule"])
         )
+        # self.lr_scheduler = torch.optim.lr_scheduler.MultiplicativeLR(
+        #     self.optimizer,
+        #     lr_lambda=partial(learning_rate_multiplier, schedule=config["lr_schedule"]),
+        # )
         self.training_options = {
             "optimizer": config["optimizer"],
             "loss_weights": config["loss_weights"],

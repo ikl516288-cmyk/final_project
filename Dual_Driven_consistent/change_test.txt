@@ -1,0 +1,100 @@
+======================================  CHANGE 1 =======================================================
+
+1# --------------------- change1 舍去无意义的attn_mask -------------------------- 
+--代码里生成的attn_mask全0，并且采用的是和标准SwinT不同的padding移位，所以这里是一种新的Swin方式？
+--依旧是两个Block叠加 一个W-MSA一个SW-MSA，这里的两者区分是用是否有shift然后是否进行padding区分
+  而是否padding不影响相对位置偏置矩阵 所以两者区别只是窗口划分不一致和窗口数量不一致？
+
+2# ------------- change1 FDFM最后高低频通道融合的时候对（B，C，1，1）进行sigmod ------------------
+
+3# ------------- change1 原先的学习率方法MultiplicativeLR是每次相乘 LambdaLR才是使用返回值作为每次更新的学习率 ---------
+MultiplicativeLR 会将函数返回值乘到当前学习率上，而不是每次直接将学习率设置成初始学习率乘以当前比例
+当 Epoch 301～400 时，代码连续乘上：[0.995,\ 0.990,\ 0.985,\ldots,0.5] 最后400的时候约为0
+
+4# -------------- change1 ESTB中两个norm用RescaleLayerNorm --------------------
+
+5# --------- change1 encode和decode的norm用LN -----------------------------
+
+Norm问题
+模块	            输入格式	    应使用的归一化
+ESTB内部 RLN    	(B,C,H,W)	    RescaleLayerNorm
+Patch Merging	    (B,L,4C)	    nn.LayerNorm
+Encoder/Decoder     最终 Norm	    (B,L,C)	nn.LayerNorm
+DFFM、普通卷积模块	 (B,C,H,W)	    InstanceNorm2d / BatchNorm2d
+
+在整个训练过程中,初始学习率、批大小、训练轮 数和权重衰减分别设置为0.0005、4、400和 5 × 10−4。
+
+# ------------ question1 不同计算N1 N2等在encode和decode使用的是共享参数的patch_merging 和 DGU 是否要单独创建各自的？ --------
+
+备份三个json
+{
+  "stage": "transmission",
+  "image_size": [240, 320],
+  "batch_size": 9, 
+  "epochs": 400,
+  "num_workers": 0,
+  "shuffle": true,
+  "optimizer": {
+    "lr": 0.0005,
+    "betas": [0.5, 0.999],
+    "weight_decay": 0.0,
+    "amsgrad": true
+  },
+  "lr_schedule": "branch_decay",
+  "loss_weights": {
+    "airlight_dop": [2.0, 1.0],
+    "transmission_dop": [2.0, 1.0],
+    "transmission": [4.0, 2.0],
+    "tgi_transmission": [2.0, 1.0]
+  },
+  "save_every": 10
+}
+
+{
+  "stage": "radiance",
+  "image_size": [240, 320],
+  "batch_size": 5,
+  "epochs": 400,
+  "num_workers": 0,
+  "shuffle": true,
+  "optimizer": {
+    "lr": 0.0001,
+    "betas": [0.5, 0.999],
+    "weight_decay": 0.0,
+    "amsgrad": true
+  },
+  "lr_schedule": "branch_decay",
+  "loss_weights": {
+    "airlight": [2.0, 1.0],
+    "radiance": [4.0, 2.0]
+  },
+  "save_every": 10
+}
+
+{
+  "stage": "joint",
+  "image_size": [240, 320],
+  "batch_size": 4,
+  "epochs": 400,
+  "num_workers": 0,
+  "shuffle": true,
+  "optimizer": {
+    "lr": 0.0005,
+    "betas": [0.5, 0.999],
+    "weight_decay": 0.0,
+    "amsgrad": true
+  },
+  "lr_schedule": "constant",
+  "loss_weights": {
+    "airlight_dop": [2.0, 1.0],
+    "transmission_dop": [2.0, 1.0],
+    "transmission": [2.0, 1.0],
+    "tgi_transmission": [2.0, 1.0],
+    "airlight": [2.0, 1.0],
+    "radiance": [2.0, 1.0]
+  },
+  "save_every": 10
+}
+
+
+

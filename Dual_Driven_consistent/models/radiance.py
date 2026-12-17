@@ -127,8 +127,9 @@ class RadianceReconstruction(nn.Module):
             )
             self.n2_decoder.append(layer_up_rgb)
             self.n2_skip_projection.append(concat_linear_rgb)
-        self.n2_encoder_norm = norm_layer(self.num_features)
-        self.n2_decoder_norm = norm_layer(self.token_dim)
+        # --------- change1 encode和decode的norm用LN -----------------------------
+        self.n2_encoder_norm = norm_layer2(self.num_features)
+        self.n2_decoder_norm = norm_layer2(self.token_dim)
         self.n2_input_projection = nn.Sequential( # 输入映射，从9通道映射到32
             spatial_projection(9, out_channels=32, kernel_size=3, bias=bias)
         )

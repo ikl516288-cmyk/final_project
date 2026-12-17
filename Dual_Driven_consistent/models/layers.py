@@ -194,6 +194,10 @@ class DGU(nn.Module):
         x_p = self.up_p(x) # （B，C/2，H*2，W*2）
         x_b = self.up_b(x) #（B，C/2，H*2，W*2）
         gates = self.gate(torch.cat((x_p, x_b), dim=1)) #拼接为（B，C，H*2，W*2）然后gate是3*3卷积，通道从C到2，就是后续权重
+
+        # ------------ change1 DGU里gate加权的时候权重先softmax一下 ---------------------
+        gates = torch.softmax(gates, dim=1)
+        
         gated_y = x_p * gates[:, [0], :, :] + x_b * gates[:, [1], :, :] # 根据之前算出来的2通道权重进行加权 （B，C/2，H*2，W*2）
         if self.factor == 4:  # 空间分辨率依然是原来的 2倍（面积变为4倍），但通道数保持不变（依然是 C）
             gated_y = self.conv(gated_y) # 卷积通道从C/2到C
@@ -347,23 +351,34 @@ class FDFM(nn.Module):
         self.pointwise_conv2 = nn.Conv2d(dim, dim, 1)
         self.softmax = nn.Softmax(dim=-1)
 
+        # ------------- change1 FDFM最后高低频通道融合的时候对（B，C，1，1）进行sigmod ------------------
+        # 得到一个B，C维度上在（0，1）？
+        self.sigmod = nn.Sigmoid()
+
     def forward(self, x):
         B, channels, H, W = x.shape
         V = self.V(x)  # 1*1conv（B，C，W，H）
         QK = self.QK(x) # 1*1conv（B，2C，W，H）
         QKV = torch.cat([QK, V], dim=1)  # （B，3C，W，H）
-        shifted_QKV = self.pad_attention_windows(QKV, self.shift_size > 0) # 窗口 padding + 移位
+        shifted_QKV = self.pad_attention_windows(QKV, self.shift_size > 0) # 根据是否shift来进行窗口 padding + 移位
         Ht, Wt = shifted_QKV.shape[2:]
-        if self.shift_size > 0 and (
-            self.attn_mask is None
-            or self.attn_mask.shape[-1] != self.window_size**2
-            or self.attn_mask.device != x.device
-        ):
-            self.attn_mask = self.build_attention_mask(Ht, Wt, x.device) # 构建 attention mask
+
+        # --------------------- change1 舍去无意义的attn_mask --------------------------
+        # if self.shift_size > 0 and (
+        #     self.attn_mask is None
+        #     or self.attn_mask.shape[-1] != self.window_size**2
+        #     or self.attn_mask.device != x.device
+        # ):
+        #     self.attn_mask = self.build_attention_mask(Ht, Wt, x.device) # 构建 attention mask
+
 
         # 低频部分自注意力 -- 划分窗口 → 窗口内自注意力 → 合并窗口 → 裁剪回原尺寸。
         shifted_QKV = shifted_QKV.permute(0, 2, 3, 1)
         qkv = partition_windows(shifted_QKV, self.window_size)
+
+        # --------------------- change1 舍去无意义的attn_mask --------------------------
+        self.attn_mask = None
+
         attn_windows = self.attn(qkv, self.attn_mask)
         shifted_out = merge_windows(attn_windows, self.window_size, Ht, Wt)
         out = shifted_out[
@@ -378,13 +393,16 @@ class FDFM(nn.Module):
         # 全局平均池化得到每个通道的标量； （B，C，1，1）？
         weight = F.avg_pool2d(addition, addition.size()[2:]).view(
             addition.size(0), addition.size(1), 1, 1)
-        # Softmax 归一化成通道权重
-        weight = self.softmax(weight)
+        
+        # ------------- change1 FDFM最后高低频通道融合的时候对（B，C，1，1）进行sigmod ------------------
+        weight = self.sigmod(weight)
+
         # 两个 1×1 卷积分别处理 addition，按通道权重加权融合
         x = self.pointwise_conv1(addition) * weight + self.pointwise_conv2(addition) * (1 - weight)
         return x
 
-    def build_attention_mask(self, H, W, device):
+        # --------------------- change1 舍去无意义的attn_mask --------------------------
+    # def build_attention_mask(self, H, W, device):
         if self.shift_size == 0:
             return None
         img_mask = torch.zeros((1, H, W, 1), device=device)
@@ -464,8 +482,11 @@ class ESTB(nn.Module): # Enhanced Swin Transformer Block
             self.shift_size = 0
             self.window_size = min(self.input_resolution)
         assert 0 <= self.shift_size < self.window_size
-        self.norm1 = norm_layer(dim)
-        self.norm2 = norm_layer(dim)
+
+        # -------------- change1 ESTB中两个norm用RescaleLayerNorm --------------------
+        self.norm1 = RescaleLayerNorm(dim)
+        self.norm2 = RescaleLayerNorm(dim)
+
         mlp_hidden_dim = int(dim * mlp_ratio)
         self.mlp = CPRC(in_features=dim, hidden_features=mlp_hidden_dim)
         self.fdfm = FDFM(dim, input_resolution, num_heads, self.window_size, self.shift_size)
@@ -512,12 +533,12 @@ class WindowSelfAttention(nn.Module):
 
         attn_mask has shape (num_heads, tokens, tokens), or is None.
         """
-        B_, N, _ = qkv.shape # B是批次，N是窗内token数（win*win），head是注意力头数，dim/head
+        B_, N, _ = qkv.shape # B_是B*nW?，N是窗内token数（win*win），head是注意力头数，dim/head
         qkv = qkv.reshape(B_, N, 3, self.num_heads, self.dim // self.num_heads)
         qkv = qkv.permute(2, 0, 3, 1, 4)
-        q, k, v = (qkv[0], qkv[1], qkv[2]) # B，h，N，C/h
+        q, k, v = (qkv[0], qkv[1], qkv[2]) # B_，h，N，C/h
         q = q * self.scale
-        attn = q @ k.transpose(-2, -1)# B，h，N，N，   N = win方
+        attn = q @ k.transpose(-2, -1)# B_，h，N，N，   N = win方
         relative_position_bias = self.meta(self.relative_positions) # 生成距离矩阵【win方，win方，2】 变换成【win方，win方，head】
         relative_position_bias = relative_position_bias.permute(2, 0, 1).contiguous() # 变成【head，win方，win方】
         attn = attn + relative_position_bias.unsqueeze(0) # 偏置变为（1，head，win方，win方）加到attn（qK/根号d）上

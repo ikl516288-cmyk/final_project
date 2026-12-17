@@ -22,21 +22,21 @@ def train_ddpcfmd():
         "--stage", choices=("transmission", "radiance", "joint"), required=True
     )
     parser.add_argument(
-        "--data-root", type=Path, required=True, help="Prepared training samples only."
+        "--data_root", type=Path, required=True, help="Prepared training samples only."
     )
     parser.add_argument("--config", type=Path, help="Defaults to configs/<stage>.json.")
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output_dir", type=Path, required=True)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument(
         "--resume", type=Path, help="Continue a checkpoint from this public training code."
     )
     parser.add_argument(
-        "--transmission-weights",
+        "--transmission_weights",
         type=Path,
         help="Initialize the joint model's transmission branch.",
     )
     parser.add_argument(
-        "--radiance-weights",
+        "--radiance_weights",
         type=Path,
         help="Initialize the joint model's radiance branch.",
     )

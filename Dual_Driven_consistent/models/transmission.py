@@ -211,8 +211,9 @@ class TransmissionEstimation(nn.Module):
             )
             self.n1_decoder.append(layer_up_rgb)
             self.n1_skip_projection.append(concat_linear_rgb)
-        self.n1_encoder_norm = norm_layer(self.num_features)
-        self.n1_decoder_norm = norm_layer(self.token_dim)
+        # --------- change1 encode和decode的norm用LN -----------------------------
+        self.n1_encoder_norm = norm_layer2(self.num_features)
+        self.n1_decoder_norm = norm_layer2(self.token_dim)
         self.n1_input_projection = nn.Sequential(  # k=3，p=3//2，尺寸不变改变通道
             spatial_projection(9, out_channels=32, kernel_size=3, bias=bias)
         )
@@ -276,8 +277,9 @@ class TransmissionEstimation(nn.Module):
             )
             self.f1_decoder.append(layer_up_fusion)
             self.f1_skip_projection.append(concat_linear_fusion)
-        self.f1_encoder_norm = norm_layer(self.num_features)
-        self.f1_decoder_norm = norm_layer(self.token_dim)
+        # --------- change1 encode和decode的norm用LN -----------------------------
+        self.f1_encoder_norm = norm_layer2(self.num_features)
+        self.f1_decoder_norm = norm_layer2(self.token_dim)
 
 
     # 输入经过初始映射的tgi 得到(x, residual, x_downsample, encoder_feature)
